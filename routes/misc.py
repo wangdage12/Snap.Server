@@ -1,6 +1,7 @@
-from flask import Blueprint, request, jsonify, send_file
+from flask import Blueprint, current_app, request, jsonify, send_file
 from app.extensions import logger, client
 from app.config import Config
+from services.git_metadata_repositories import METADATA_FILTER, METADATA_REPOSITORY, client_mirrors, collection
 
 misc_bp = Blueprint("misc", __name__)
 
@@ -87,13 +88,13 @@ def git_repository_all():
             "data": repositories
         })
     
-    # 从数据库获取 Git 仓库列表
-    git_repositories = list(client.ht_server.git_repository.find({}))
-    
-    for repo in git_repositories:
-        repo.pop('_id', None)
-    
-    logger.debug(f"Git repositories: {git_repositories}")
+    name = request.args.get("name")
+    if name == METADATA_REPOSITORY:
+        settings = current_app.extensions["metadata"].status()["settings"]
+        git_repositories = client_mirrors(settings)
+    else:
+        git_repositories = list(collection().find({"$nor": [METADATA_FILTER]}, {"_id": 0}))
+        git_repositories.extend(client_mirrors())
     
     return jsonify({
         "code": 0,

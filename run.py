@@ -6,7 +6,7 @@ sentry_sdk.init(
     dsn="https://d1cad1d2b442cf8431df3ee4bab925e0@o4507525750521856.ingest.us.sentry.io/4510623668830208",
     # Add data like request headers and IP for users,
     # see https://docs.sentry.io/platforms/python/data-management/data-collected/ for more info
-    send_default_pii=True,
+    # send_default_pii=True,
     traces_sample_rate=1.0,
 )
 
