@@ -475,19 +475,20 @@ def passport_userinfo():
             "retcode": 2,
             "message": "用户不存在\nUser not found",
             "data": None
-        })
+        }), 401
     
     logger.info(f"User info retrieved: {user['email']}")
     return jsonify({
         "retcode": 0,
         "message": "success",
         "data": {
-            "NormalizedUserName": user['NormalizedUserName'],
-            "UserName": user['UserName'],
-            "IsLicensedDeveloper": user['IsLicensedDeveloper'],
-            "IsMaintainer": user['IsMaintainer'],
-            "GachaLogExpireAt": user['GachaLogExpireAt'],
-            "CdnExpireAt": user['CdnExpireAt']
+            "id": user['_id'],
+            "NormalizedUserName": user.get('NormalizedUserName', user['email']),
+            "UserName": user.get('UserName', user['email']),
+            "IsLicensedDeveloper": user.get('IsLicensedDeveloper') is True,
+            "IsMaintainer": user.get('IsMaintainer') is True,
+            "GachaLogExpireAt": user.get('GachaLogExpireAt', "1970-01-01T00:00:00Z"),
+            "CdnExpireAt": user.get('CdnExpireAt', "1970-01-01T00:00:00Z")
         }
     })
 
@@ -509,7 +510,7 @@ def passport_refresh_token():
         }), 400
     
     user_id = verify_token(decrypted_refresh_token)
-    if not user_id:
+    if not user_id or not get_user_by_id(user_id):
         logger.warning("Invalid or expired refresh token")
         return jsonify({
             "retcode": 1,

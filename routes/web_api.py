@@ -1,8 +1,7 @@
 import datetime
-from bson import ObjectId
 from flask import Blueprint, request, jsonify
-from app.utils.jwt_utils import verify_token, create_token
-from services.auth_service import verify_user_credentials, get_users_with_search
+from app.utils.jwt_utils import create_token
+from services.auth_service import verify_user_credentials
 from app.decorators import require_maintainer_permission
 from app.extensions import generate_numeric_id, client, logger, config_loader
 
@@ -210,47 +209,4 @@ def web_api_get_announcement(announcement_id):
         "code": 0,
         "message": "success",
         "data": announcement
-    })
-
-
-@web_api_bp.route('/web-api/users', methods=['GET'])
-def web_api_get_users():
-    """获取所有用户列表，需要验证token，并且需要高权限"""
-    # 获取用户信息
-    token = request.headers.get('Authorization', '').replace('Bearer ', '')
-    user_id = verify_token(token)
-    
-    if not user_id:
-        logger.warning("Invalid or expired token")
-        return jsonify({
-            "code": 1,
-            "message": "登录无效，请重新登录\nInvalid or expired token",
-            "data": None
-        }), 401
-
-    # 检查用户是否具有高权限
-    user = client.ht_server.users.find_one({"_id": ObjectId(user_id)})
-    if not user or not (user.get("IsMaintainer", False) and user.get("IsLicensedDeveloper", False)):
-        logger.warning(f"User {user_id} does not have required permissions")
-        logger.debug(f"User details: {user}")
-        return jsonify({
-            "code": 2,
-            "message": "权限不足\nInsufficient permissions",
-            "data": None
-        }), 403
-
-    # 获取查询参数
-    q = request.args.get("q", "").strip()
-    role = request.args.get("role", "").strip() if request.args.get("role") else None
-    email = request.args.get("email", "").strip() if request.args.get("email") else None
-    username = request.args.get("username", "").strip() if request.args.get("username") else None
-    id_param = request.args.get("id", "").strip() if request.args.get("id") else None
-    is_licensed = request.args.get("is", "").strip() if request.args.get("is") else None
-
-    users = get_users_with_search(q, role, email, username, id_param, is_licensed)
-
-    return jsonify({
-        "code": 0,
-        "message": "success",
-        "data": users
     })

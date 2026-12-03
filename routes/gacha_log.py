@@ -1,5 +1,6 @@
 from flask import Blueprint, request, jsonify
 from app.utils.jwt_utils import verify_token
+from services.auth_service import get_user_by_id
 from services.gacha_log_service import (
     get_gacha_log_entries, get_gacha_log_end_ids, upload_gacha_log, 
     retrieve_gacha_log, delete_gacha_log
@@ -7,6 +8,12 @@ from services.gacha_log_service import (
 from app.extensions import logger
 
 gacha_log_bp = Blueprint("gacha_log", __name__)
+
+
+def authenticated_user_id():
+    token = request.headers.get('Authorization', '').replace('Bearer ', '')
+    user_id = verify_token(token)
+    return user_id if user_id and get_user_by_id(user_id) else None
 
 
 @gacha_log_bp.route('/GachaLog/Statistics/Distribution/<distributionType>', methods=['GET'])
@@ -22,8 +29,7 @@ def gacha_log_statistics_distribution(distributionType):
 @gacha_log_bp.route('/GachaLog/Entries', methods=['GET'])
 def gacha_log_entries():
     """获取用户的祈愿记录条目列表"""
-    token = request.headers.get('Authorization', '').replace('Bearer ', '')
-    user_id = verify_token(token)
+    user_id = authenticated_user_id()
     
     if not user_id:
         logger.warning("Invalid or expired token")
@@ -47,8 +53,7 @@ def gacha_log_entries():
 @gacha_log_bp.route('/GachaLog/EndIds', methods=['GET'])
 def gacha_log_end_ids():
     """获取指定 UID 用户的祈愿记录最新 ID"""
-    token = request.headers.get('Authorization', '').replace('Bearer ', '')
-    user_id = verify_token(token)
+    user_id = authenticated_user_id()
     
     if not user_id:
         logger.warning("Invalid or expired token")
@@ -74,8 +79,7 @@ def gacha_log_end_ids():
 @gacha_log_bp.route('/GachaLog/Upload', methods=['POST'])
 def gacha_log_upload():
     """上传祈愿记录"""
-    token = request.headers.get('Authorization', '').replace('Bearer ', '')
-    user_id = verify_token(token)
+    user_id = authenticated_user_id()
     
     if not user_id:
         logger.warning("Invalid or expired token")
@@ -102,8 +106,7 @@ def gacha_log_upload():
 @gacha_log_bp.route('/GachaLog/Retrieve', methods=['POST'])
 def gacha_log_retrieve():
     """从云端检索用户的祈愿记录数据"""
-    token = request.headers.get('Authorization', '').replace('Bearer ', '')
-    user_id = verify_token(token)
+    user_id = authenticated_user_id()
     
     if not user_id:
         logger.warning("Invalid or expired token")
@@ -131,8 +134,7 @@ def gacha_log_retrieve():
 @gacha_log_bp.route('/GachaLog/Delete', methods=['GET'])
 def gacha_log_delete():
     """删除用户的祈愿记录"""
-    token = request.headers.get('Authorization', '').replace('Bearer ', '')
-    user_id = verify_token(token)
+    user_id = authenticated_user_id()
     
     if not user_id:
         logger.warning("Invalid or expired token")
