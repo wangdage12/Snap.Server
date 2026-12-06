@@ -44,6 +44,8 @@ def mirror_fields(data):
     fields = {}
     for key in ("name", "https_url", "web_url", "branch"):
         value = data.get(key, "")
+        if key == "branch" and value is None:
+            value = ""
         if not isinstance(value, str):
             raise ValueError(f"无效配置项 {key}")
         fields[key] = value.strip()
@@ -60,11 +62,13 @@ def mirror_fields(data):
 
 
 def client_mirrors(settings=None):
-    mirrors = list(collection().find(
-        PUBLIC_METADATA_FILTER, {**PUBLIC_FIELDS, "_id": 0}
-    ).sort("_id", 1))
-    for mirror in mirrors:
-        mirror["web_url"] = mirror.get("web_url") or mirror["https_url"]
+    mirrors = []
+    for mirror in collection().find(PUBLIC_METADATA_FILTER, {**PUBLIC_FIELDS, "_id": 0}).sort("_id", 1):
+        clone_url = mirror.get("https_url")
+        if not isinstance(clone_url, str) or not clone_url.strip():
+            continue
+        mirror["web_url"] = mirror.get("web_url") or clone_url
+        mirrors.append(mirror)
     if settings is None:
         return mirrors
 

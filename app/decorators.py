@@ -4,6 +4,7 @@ from flask import request, jsonify, make_response
 from bson import ObjectId
 from app import extensions
 from app.utils.jwt_utils import verify_token
+from services.auth_service import ACTIVE_USER
 
 
 def _require_roles(*roles):
@@ -16,7 +17,7 @@ def _require_roles(*roles):
                 return jsonify(code=1, message="登录无效，请重新登录"), 401
 
             user = extensions.client.ht_server.users.find_one(
-                {"_id": ObjectId(user_id)}, {"password": 0}
+                {"_id": ObjectId(user_id), **ACTIVE_USER}, {"password": 0}
             )
             if not user:
                 return jsonify(code=1, message="登录无效，请重新登录"), 401

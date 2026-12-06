@@ -2,7 +2,7 @@ from bson import ObjectId
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from werkzeug.security import generate_password_hash, check_password_hash
-from app.extensions import client, logger
+from app.extensions import client, logger, require_unique_email_index
 from app.config import Config
 from app.config_loader import config_loader
 from Crypto.Cipher import PKCS1_OAEP
@@ -13,6 +13,8 @@ import datetime
 import SendEmailTool
 import re
 import base64
+
+ACTIVE_USER = {"deletion_started_at": {"$exists": False}}
 
 def decrypt_data(encrypted_data: str) -> str:
     """使用RSA私钥解密数据"""
@@ -125,9 +127,12 @@ def send_verification_email(email: str, code: str, ACTION_NAME="注册", EXPIRE_
         return False
 
 
-def verify_user_credentials(email: str, password: str) -> dict | None:
+def verify_user_credentials(email: str, password: str, *, include_pending_deletion=False) -> dict | None:
     """验证用户凭据"""
-    user = client.ht_server.users.find_one({"email": email})
+    query = {"email": email}
+    if not include_pending_deletion:
+        query.update(ACTIVE_USER)
+    user = client.ht_server.users.find_one(query)
     
     if not user or not check_password_hash(user['password'], password):
         return None
@@ -137,6 +142,7 @@ def verify_user_credentials(email: str, password: str) -> dict | None:
 
 def create_user_account(email: str, password: str, *, roles: dict | None = None) -> dict | None:
     """创建新用户账户"""
+    require_unique_email_index()
     # 检查用户是否已存在
     existing_user = client.ht_server.users.find_one({"email": email})
     if existing_user:
@@ -172,14 +178,12 @@ def create_user_account(email: str, password: str, *, roles: dict | None = None)
 
 def get_user_by_id(user_id: str) -> dict | None:
     """根据ID获取用户信息"""
-    try:
-        user = client.ht_server.users.find_one({"_id": ObjectId(user_id)})
-        if user:
-            user['_id'] = str(user['_id'])
-        return user
-    except Exception as e:
-        logger.error(f"Error retrieving user by ID: {e}")
+    if not isinstance(user_id, str) or not ObjectId.is_valid(user_id):
         return None
+    user = client.ht_server.users.find_one({"_id": ObjectId(user_id), **ACTIVE_USER})
+    if user:
+        user["_id"] = str(user["_id"])
+    return user
 
 
 def get_user_by_email(email: str) -> dict | None:
@@ -191,7 +195,7 @@ def update_user_password(email: str, password: str) -> dict | None:
     """根据邮箱更新用户密码并返回更新后的用户信息"""
     hashed_password = generate_password_hash(password)
     return client.ht_server.users.find_one_and_update(
-        {"email": email},
+        {"email": email, **ACTIVE_USER},
         {"$set": {"password": hashed_password}},
         return_document=ReturnDocument.AFTER
     )
@@ -199,6 +203,7 @@ def update_user_password(email: str, password: str) -> dict | None:
 
 def update_user_email(email: str, new_email: str) -> tuple[str, dict | None]:
     """更新用户邮箱，并同步客户端依赖的用户名字段"""
+    require_unique_email_index()
     if email == new_email:
         return "same_email", None
 
@@ -211,7 +216,7 @@ def update_user_email(email: str, new_email: str) -> tuple[str, dict | None]:
 
     try:
         updated_user = client.ht_server.users.find_one_and_update(
-            {"_id": existing_user["_id"], "email": email},
+            {"_id": existing_user["_id"], "email": email, **ACTIVE_USER},
             {"$set": user_email_fields(new_email)},
             return_document=ReturnDocument.AFTER
         )
@@ -224,20 +229,38 @@ def update_user_email(email: str, new_email: str) -> tuple[str, dict | None]:
     return "success", updated_user
 
 
-def delete_user_account(email: str) -> dict | None:
+def delete_user_account(email: str, user_id: ObjectId) -> dict | None:
     """删除用户账号及其关联数据"""
-    return delete_user({"email": email})
+    return delete_user({"email": email, "_id": user_id})
 
 
 def delete_user(query: dict) -> dict | None:
-    user = client.ht_server.users.find_one_and_delete(query, projection={"email": 1})
+    db = client.ht_server
+    # Keep the email reserved while retries finish deleting related data.
+    user = db.users.find_one_and_update(
+        {**query, **ACTIVE_USER},
+        {"$currentDate": {"deletion_started_at": True}},
+        projection={"email": 1, "deletion_started_at": 1},
+        return_document=ReturnDocument.AFTER,
+    )
+    if user is None:
+        user = db.users.find_one(
+            {**query, "deletion_started_at": {"$exists": True}}, {"email": 1, "deletion_started_at": 1}
+        )
     if not user:
         return None
 
     user_id = str(user["_id"])
-    client.ht_server.GachaLog.delete_many({"user_id": user_id})
+    db.GachaLog.delete_many({"user_id": user_id})
     if user.get("email"):
-        client.ht_server.verification_codes.delete_many({"email": user["email"]})
+        db.verification_codes.delete_many({
+            "email": user["email"],
+            "$or": [
+                {"created_at": {"$lte": user["deletion_started_at"]}},
+                {"created_at": {"$exists": False}},
+            ],
+        })
+    db.users.delete_one({"_id": user["_id"], "deletion_started_at": {"$exists": True}})
     return user
 
 

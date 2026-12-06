@@ -2,17 +2,28 @@ import re
 
 from bson import ObjectId
 from flask import Blueprint, jsonify, request
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from werkzeug.security import generate_password_hash
 
 from app import extensions
 from app.decorators import require_full_admin_permission
-from services.auth_service import create_user_account, delete_user, get_users_with_search, user_email_fields
+from services.auth_service import ACTIVE_USER, create_user_account, delete_user, get_users_with_search, user_email_fields
 
 
 users_bp = Blueprint("users", __name__, url_prefix="/web-api/users")
 ROLE_FIELDS = ("IsMaintainer", "IsLicensedDeveloper")
 EMAIL_PATTERN = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+
+
+@users_bp.errorhandler(extensions.EmailWritesUnavailable)
+def email_writes_unavailable(_error):
+    return jsonify(code=1, message="邮箱写入暂不可用，请联系运维"), 503
+
+
+@users_bp.errorhandler(PyMongoError)
+def user_database_unavailable(error):
+    extensions.logger.warning("User management database request failed: %s", type(error).__name__)
+    return jsonify(code=1, message="用户服务暂不可用，请重试"), 503
 
 
 def user_fields(data, *, creating=False):
@@ -92,12 +103,12 @@ def edit_user(user_id):
         return jsonify(code=1, message="请提供要更新的资料"), 400
 
     collection = extensions.client.ht_server.users
-    if "email" in fields and collection.find_one({"email": fields["email"], "_id": {"$ne": ObjectId(user_id)}}):
-        return jsonify(code=1, message="该邮箱已被使用"), 409
+    if "email" in fields:
+        extensions.require_unique_email_index()
     if "password" in fields:
         fields["password"] = generate_password_hash(fields["password"])
     try:
-        result = collection.update_one({"_id": ObjectId(user_id)}, {"$set": fields})
+        result = collection.update_one({"_id": ObjectId(user_id), **ACTIVE_USER}, {"$set": fields})
     except DuplicateKeyError:
         return jsonify(code=1, message="该邮箱已被使用"), 409
     if not result.matched_count:

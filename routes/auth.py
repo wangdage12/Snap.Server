@@ -1,4 +1,5 @@
 from flask import Blueprint, request, jsonify
+from pymongo.errors import PyMongoError
 from app.utils.jwt_utils import create_token, verify_token, create_refresh_token
 from services.auth_service import (
     decrypt_data, send_verification_email, verify_user_credentials,
@@ -19,7 +20,7 @@ from services.verification_code_service import (
     delete_verification_codes,
     verify_code,
 )
-from app.extensions import generate_code, logger , config_loader
+from app.extensions import EmailWritesUnavailable, generate_code, logger, config_loader
 from app.config import Config
 
 auth_bp = Blueprint("auth", __name__)
@@ -32,6 +33,17 @@ def hutao_response(retcode: int, message: str, data=None, l10n_key=None, status_
         "data": data,
         "l10nKey": l10n_key,
     }), status_code
+
+
+@auth_bp.errorhandler(EmailWritesUnavailable)
+def email_writes_unavailable(_error):
+    return hutao_response(1, "邮箱写入暂不可用，请联系运维\nEmail changes are temporarily unavailable", status_code=503)
+
+
+@auth_bp.errorhandler(PyMongoError)
+def account_database_unavailable(error):
+    logger.warning("Account database request failed: %s", type(error).__name__)
+    return hutao_response(1, "账户服务暂不可用，请重试\nAccount service unavailable, please retry", status_code=503)
 
 
 def build_token_set(user_id: str) -> dict:
@@ -414,7 +426,7 @@ def passport_cancel():
             status_code=400,
         )
 
-    user = verify_user_credentials(decrypted_email, decrypted_password)
+    user = verify_user_credentials(decrypted_email, decrypted_password, include_pending_deletion=True)
     if not user:
         return hutao_response(
             3,
@@ -442,7 +454,7 @@ def passport_cancel():
             "验证码无效或已过期\nInvalid or expired verification code",
         )
 
-    deleted_user = delete_user_account(decrypted_email)
+    deleted_user = delete_user_account(decrypted_email, user["_id"])
     if not deleted_user:
         return hutao_response(
             6,

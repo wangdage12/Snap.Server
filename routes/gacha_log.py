@@ -1,4 +1,5 @@
 from flask import Blueprint, request, jsonify
+from pymongo.errors import PyMongoError
 from app.utils.jwt_utils import verify_token
 from services.auth_service import get_user_by_id
 from services.gacha_log_service import (
@@ -8,6 +9,12 @@ from services.gacha_log_service import (
 from app.extensions import logger
 
 gacha_log_bp = Blueprint("gacha_log", __name__)
+
+
+@gacha_log_bp.errorhandler(PyMongoError)
+def gacha_database_unavailable(error):
+    logger.warning("Gacha log database request failed: %s", type(error).__name__)
+    return jsonify(retcode=1, message="祈愿记录服务暂不可用，请重试\nGacha log service unavailable, please retry", data=None), 503
 
 
 def authenticated_user_id():
