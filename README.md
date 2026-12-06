@@ -108,6 +108,7 @@ print("Keys generated.")
 | EMAIL.SUBJECT | 验证邮件的主题 |
 | RSA.PRIVATE_KEY_FILE | RSA私钥文件路径 |
 | RSA.PUBLIC_KEY_FILE | RSA公钥文件路径 |
+| METADATA.DATA_DIR | 元数据状态、Git 缓存和 ZIP 包的目录，默认是项目根目录下的 `metadata-data` |
 | VERIFICATION_CODE.EXPIRE_MINUTES | 验证码过期时间（分钟） |
 | LOGGING.LEVEL | 日志记录级别，生产环境建议设置为INFO |
 | LOGGING.FORMAT | 日志记录格式 |
@@ -131,6 +132,20 @@ pip install -r requirements.txt && python -m gunicorn run:app --bind 0.0.0.0:522
 ```
 
 请根据服务器性能调整`--workers`和`--threads`参数。
+
+### 发布元数据
+
+在服务器安装 Git，并确保运行服务的账户可以在 `METADATA.DATA_DIR` 写入文件。同一套 API 的各个进程需要使用同一个持久化目录，文件锁用于避免重复同步。元数据配置存放在该目录的状态文件中。
+
+拥有运维权限的账号可以在「系统管理 → 元数据管理」设置 Git 地址、分支、同步间隔和缓存时间，也可以手动发起同步。仓库须包含客户端使用的 `Genshin/<语言>/` 目录。同步成功后，相同提交会复用现有 ZIP，同步失败时继续提供上次发布的版本。
+
+- `GET /metadata/latest` 返回 Git 提交版本、ZIP 下载地址、SHA-256、大小和发布时间，支持按后台设置短期缓存。
+- `GET /metadata/zip/<sha256>.zip` 提供带 ETag 的 ZIP，URL 按内容哈希区分，可长期缓存。
+- `GET /metadata/gacha-items` 提供网页祈愿记录使用的物品 JSON。每次同步从同一份 ZIP 生成，默认选用简体中文，缺少时使用可用语言。服务启动后会为已有 ZIP 补生成。
+- 配置 CDN 时，将 ZIP 下载地址前缀指向 CDN 上代理 `/metadata/zip/` 的目录，例如 `https://cdn.example.com/api/metadata/zip`。留空时客户端通过当前 API 下载。反向代理需公开上述路径，并保留 ZIP 的 Range 请求与 206 响应。
+- 运维可在元数据管理页修改客户端的公开 Git 镜像。发布设置中的 Git 源也参与客户端回退。原有 MongoDB 镜像无需迁移。
+
+用户管理需要同时具备运维和开发者权限。新增或修改账号时，服务使用邮箱作为登录名。部署时服务会尝试建立邮箱唯一索引，已有重复邮箱或冲突索引需要在 MongoDB 中处理。
 
 ### API文档和官方开放平台
 

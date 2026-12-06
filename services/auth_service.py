@@ -1,7 +1,8 @@
 from bson import ObjectId
 from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 from werkzeug.security import generate_password_hash, check_password_hash
-from app.extensions import client, logger
+from app.extensions import client, logger, require_unique_email_index
 from app.config import Config
 from app.config_loader import config_loader
 from Crypto.Cipher import PKCS1_OAEP
@@ -12,6 +13,8 @@ import datetime
 import SendEmailTool
 import re
 import base64
+
+ACTIVE_USER = {"deletion_started_at": {"$exists": False}}
 
 def decrypt_data(encrypted_data: str) -> str:
     """使用RSA私钥解密数据"""
@@ -124,9 +127,12 @@ def send_verification_email(email: str, code: str, ACTION_NAME="注册", EXPIRE_
         return False
 
 
-def verify_user_credentials(email: str, password: str) -> dict | None:
+def verify_user_credentials(email: str, password: str, *, include_pending_deletion=False) -> dict | None:
     """验证用户凭据"""
-    user = client.ht_server.users.find_one({"email": email})
+    query = {"email": email}
+    if not include_pending_deletion:
+        query.update(ACTIVE_USER)
+    user = client.ht_server.users.find_one(query)
     
     if not user or not check_password_hash(user['password'], password):
         return None
@@ -134,8 +140,9 @@ def verify_user_credentials(email: str, password: str) -> dict | None:
     return user
 
 
-def create_user_account(email: str, password: str) -> dict | None:
+def create_user_account(email: str, password: str, *, roles: dict | None = None) -> dict | None:
     """创建新用户账户"""
+    require_unique_email_index()
     # 检查用户是否已存在
     existing_user = client.ht_server.users.find_one({"email": email})
     if existing_user:
@@ -158,7 +165,12 @@ def create_user_account(email: str, password: str) -> dict | None:
         "CdnExpireAt": "2099-01-01T00:00:00Z"
     }
     
-    result = client.ht_server.users.insert_one(new_user)
+    if roles:
+        new_user.update(roles)
+    try:
+        result = client.ht_server.users.insert_one(new_user)
+    except DuplicateKeyError:
+        return None
     new_user['_id'] = result.inserted_id
     
     return new_user
@@ -166,14 +178,12 @@ def create_user_account(email: str, password: str) -> dict | None:
 
 def get_user_by_id(user_id: str) -> dict | None:
     """根据ID获取用户信息"""
-    try:
-        user = client.ht_server.users.find_one({"_id": ObjectId(user_id)})
-        if user:
-            user['_id'] = str(user['_id'])
-        return user
-    except Exception as e:
-        logger.error(f"Error retrieving user by ID: {e}")
+    if not isinstance(user_id, str) or not ObjectId.is_valid(user_id):
         return None
+    user = client.ht_server.users.find_one({"_id": ObjectId(user_id), **ACTIVE_USER})
+    if user:
+        user["_id"] = str(user["_id"])
+    return user
 
 
 def get_user_by_email(email: str) -> dict | None:
@@ -185,7 +195,7 @@ def update_user_password(email: str, password: str) -> dict | None:
     """根据邮箱更新用户密码并返回更新后的用户信息"""
     hashed_password = generate_password_hash(password)
     return client.ht_server.users.find_one_and_update(
-        {"email": email},
+        {"email": email, **ACTIVE_USER},
         {"$set": {"password": hashed_password}},
         return_document=ReturnDocument.AFTER
     )
@@ -193,6 +203,7 @@ def update_user_password(email: str, password: str) -> dict | None:
 
 def update_user_email(email: str, new_email: str) -> tuple[str, dict | None]:
     """更新用户邮箱，并同步客户端依赖的用户名字段"""
+    require_unique_email_index()
     if email == new_email:
         return "same_email", None
 
@@ -203,17 +214,14 @@ def update_user_email(email: str, new_email: str) -> tuple[str, dict | None]:
     if get_user_by_email(new_email):
         return "new_email_exists", None
 
-    updated_user = client.ht_server.users.find_one_and_update(
-        {"_id": existing_user["_id"]},
-        {
-            "$set": {
-                "email": new_email,
-                "NormalizedUserName": new_email,
-                "UserName": new_email,
-            }
-        },
-        return_document=ReturnDocument.AFTER
-    )
+    try:
+        updated_user = client.ht_server.users.find_one_and_update(
+            {"_id": existing_user["_id"], "email": email, **ACTIVE_USER},
+            {"$set": user_email_fields(new_email)},
+            return_document=ReturnDocument.AFTER
+        )
+    except DuplicateKeyError:
+        return "new_email_exists", None
 
     if not updated_user:
         return "update_failed", None
@@ -221,26 +229,48 @@ def update_user_email(email: str, new_email: str) -> tuple[str, dict | None]:
     return "success", updated_user
 
 
-def delete_user_account(email: str) -> dict | None:
+def delete_user_account(email: str, user_id: ObjectId) -> dict | None:
     """删除用户账号及其关联数据"""
-    user = get_user_by_email(email)
+    return delete_user({"email": email, "_id": user_id})
+
+
+def delete_user(query: dict) -> dict | None:
+    db = client.ht_server
+    # Keep the email reserved while retries finish deleting related data.
+    user = db.users.find_one_and_update(
+        {**query, **ACTIVE_USER},
+        {"$currentDate": {"deletion_started_at": True}},
+        projection={"email": 1, "deletion_started_at": 1},
+        return_document=ReturnDocument.AFTER,
+    )
+    if user is None:
+        user = db.users.find_one(
+            {**query, "deletion_started_at": {"$exists": True}}, {"email": 1, "deletion_started_at": 1}
+        )
     if not user:
         return None
 
-    result = client.ht_server.users.delete_one({"_id": user["_id"]})
-    if result.deleted_count <= 0:
-        return None
-
     user_id = str(user["_id"])
-    client.ht_server.GachaLog.delete_many({"user_id": user_id})
-    client.ht_server.verification_codes.delete_many({"email": email})
+    db.GachaLog.delete_many({"user_id": user_id})
+    if user.get("email"):
+        db.verification_codes.delete_many({
+            "email": user["email"],
+            "$or": [
+                {"created_at": {"$lte": user["deletion_started_at"]}},
+                {"created_at": {"$exists": False}},
+            ],
+        })
+    db.users.delete_one({"_id": user["_id"], "deletion_started_at": {"$exists": True}})
     return user
 
 
-def get_users_with_search(query_text="", role=None, email=None, username=None, id=None, is_licensed=None) -> list:
+def user_email_fields(email):
+    return {"email": email, "NormalizedUserName": email, "UserName": email}
+
+
+def get_users_with_search(query_text="", role=None, email=None, username=None, user_id=None,
+                          is_licensed=None, *, page=None, page_size=20):
     """获取用户列表，支持多种筛选条件"""
-    import re
-    
     # 构建查询条件
     query = {}
     and_conditions = []
@@ -256,7 +286,7 @@ def get_users_with_search(query_text="", role=None, email=None, username=None, i
         or_conditions.append({
             "email": {"$regex": re.escape(query_text), "$options": "i"}
         })
-        # _id 搜索（支持完整或前缀）
+        # ObjectId 使用完整 ID 匹配。
         if ObjectId.is_valid(query_text):
             or_conditions.append({
                 "_id": ObjectId(query_text)
@@ -290,22 +320,18 @@ def get_users_with_search(query_text="", role=None, email=None, username=None, i
             "UserName": {"$regex": re.escape(username), "$options": "i"}
         })
 
-    # 按用户ID筛选（支持模糊匹配）
-    if id:
-        if ObjectId.is_valid(id):
-            and_conditions.append({"_id": ObjectId(id)})
+    if user_id:
+        if ObjectId.is_valid(user_id):
+            and_conditions.append({"_id": ObjectId(user_id)})
         else:
-            # 如果不是有效的 ObjectId，尝试匹配字符串形式的 _id
-            and_conditions.append({
-                "_id": {"$regex": re.escape(id), "$options": "i"}
-            })
+            and_conditions.append({"_id": {"$in": []}})
 
     # 按状态筛选
     if is_licensed:
         if is_licensed == "licensed":
             and_conditions.append({"IsLicensedDeveloper": True})
         elif is_licensed == "not-licensed":
-            and_conditions.append({"IsLicensedDeveloper": False})
+            and_conditions.append({"IsLicensedDeveloper": {"$ne": True}})
 
     # 构建 AND 查询
     if and_conditions:
@@ -314,28 +340,31 @@ def get_users_with_search(query_text="", role=None, email=None, username=None, i
         else:
             query = {"$and": and_conditions}
 
-    # 查询数据库（排除密码）
-    cursor = client.ht_server.users.find(query, {"password": 0})
+    collection = client.ht_server.users
+    cursor = collection.find(query, {
+        "email": 1, "UserName": 1, "NormalizedUserName": 1, "CreatedAt": 1,
+        "IsMaintainer": 1, "IsLicensedDeveloper": 1, "GachaLogExpireAt": 1, "CdnExpireAt": 1,
+    }).sort("_id", -1)
+    total = None
+    if page is not None:
+        total = collection.count_documents(query)
+        cursor = cursor.skip((page - 1) * page_size).limit(page_size)
 
-    # 去重（按 _id）
-    users_map = {}
-    for u in cursor:
-        users_map[str(u["_id"])] = u
-
-    users = list(users_map.values())
-
-    # 数据格式化
-    CST = ZoneInfo("Asia/Shanghai")
-    
+    local_timezone = ZoneInfo("Asia/Shanghai")
+    users = list(cursor)
     for u in users:
         u['_id'] = str(u['_id'])
+        for key in ("IsMaintainer", "IsLicensedDeveloper"):
+            u[key] = u.get(key) is True
 
         created_at = u.get("CreatedAt")
-        if created_at:
+        if isinstance(created_at, datetime.datetime):
             if created_at.tzinfo is None:
                 created_at = created_at.replace(tzinfo=timezone.utc)
 
-            created_at_cst = created_at.astimezone(CST)
+            created_at_cst = created_at.astimezone(local_timezone)
             u["CreatedAt"] = created_at_cst.strftime("%Y-%m-%d %H:%M:%S")
 
-    return users
+    if page is None:
+        return users
+    return {"items": users, "total": total, "page": page, "page_size": page_size}

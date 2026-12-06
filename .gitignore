@@ -9,3 +9,4 @@ __pycache__/
 
 # 配置json文件
 config.json
+metadata-data/

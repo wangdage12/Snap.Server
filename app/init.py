@@ -1,5 +1,7 @@
 from flask import Flask
+from pathlib import Path
 from app.config import Config
+from app.config_loader import config_loader
 from app.extensions import init_mongo
 
 def create_app():
@@ -16,6 +18,17 @@ def create_app():
     from routes.web_api import web_api_bp
     from routes.misc import misc_bp
     from routes.download_resource import download_resource_bp
+    from routes.metadata import metadata_bp
+    from routes.users import users_bp
+    from services.metadata_service import MetadataService
+
+    data_dir = Path(config_loader.get('METADATA.DATA_DIR', 'metadata-data'))
+    if not data_dir.is_absolute():
+        data_dir = Path(app.root_path).parent / data_dir
+    metadata = MetadataService(data_dir)
+    app.extensions['metadata'] = metadata
+    if not Config.ISTEST_MODE:
+        metadata.start_scheduler()
 
     app.register_blueprint(announcement_bp, url_prefix="/Announcement")
     app.register_blueprint(auth_bp)
@@ -23,6 +36,8 @@ def create_app():
     app.register_blueprint(web_api_bp)
     app.register_blueprint(misc_bp)
     app.register_blueprint(download_resource_bp)
+    app.register_blueprint(metadata_bp)
+    app.register_blueprint(users_bp)
 
     # CORS
     @app.after_request
