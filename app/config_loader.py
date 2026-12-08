@@ -119,6 +119,10 @@ class ConfigLoader:
     @property
     def EMAIL_OFFICIAL_WEBSITE(self) -> str:
         return self.get('EMAIL.OFFICIAL_WEBSITE', 'https://htserver.wdg.cloudns.ch/')
+
+    @property
+    def WEB_BASE_URL(self) -> str:
+        return self.get('WEB_BASE_URL', 'https://htserver.wdg12.work').rstrip('/')
     
     @property
     def EMAIL_SUBJECT(self) -> str:

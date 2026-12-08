@@ -13,7 +13,7 @@ from zipfile import BadZipFile
 from filelock import FileLock, Timeout
 
 from app.extensions import logger
-from services.gacha_metadata import build_gacha_items
+from services.gacha_metadata import build_achievement_metadata, build_gacha_items
 from services.git_metadata_repositories import validate_branch, validate_http_url
 
 
@@ -119,8 +119,20 @@ class MetadataService:
                 return path, state["settings"]["manifest_cache_seconds"]
         return None, 0
 
+    def achievement_metadata(self):
+        state = self._read_state()
+        publication = state.get("publication")
+        if publication:
+            path = self._achievement_metadata_path(publication["sha256"])
+            if path.is_file():
+                return path, state["settings"]["manifest_cache_seconds"]
+        return None, 0
+
     def _gacha_items_path(self, sha256):
         return self.data_dir / "web" / f"{sha256}.json"
+
+    def _achievement_metadata_path(self, sha256):
+        return self.data_dir / "web" / f"{sha256}-achievements.json"
 
     def _publish_gacha_items(self, archive, sha256, temporary):
         destination = self._gacha_items_path(sha256)
@@ -129,6 +141,16 @@ class MetadataService:
         items = build_gacha_items(archive)
         staged = temporary / "gacha-items.json"
         staged.write_text(json.dumps(items, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        destination.parent.mkdir(exist_ok=True)
+        staged.replace(destination)
+
+    def _publish_achievement_metadata(self, archive, sha256, temporary):
+        destination = self._achievement_metadata_path(sha256)
+        if destination.is_file():
+            return
+        metadata = build_achievement_metadata(archive)
+        staged = temporary / "achievement-metadata.json"
+        staged.write_text(json.dumps(metadata, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         destination.parent.mkdir(exist_ok=True)
         staged.replace(destination)
 
@@ -173,11 +195,12 @@ class MetadataService:
             return
         sha256 = publication["sha256"]
         archive = self.archive_path(sha256)
-        if self._gacha_items_path(sha256).is_file() or not archive.is_file():
+        if (self._gacha_items_path(sha256).is_file() and self._achievement_metadata_path(sha256).is_file()) or not archive.is_file():
             return
         try:
             with TemporaryDirectory(dir=self.data_dir) as temporary:
                 self._publish_gacha_items(archive, sha256, Path(temporary))
+                self._publish_achievement_metadata(archive, sha256, Path(temporary))
         except (BadZipFile, OSError, ValueError) as error:
             logger.warning("Could not generate web metadata for %s: %s", sha256, error)
             self.web_backfill_retry_at = time() + 60
@@ -203,6 +226,7 @@ class MetadataService:
                 sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
             size = archive.stat().st_size
             self._publish_gacha_items(archive, sha256, Path(temporary))
+            self._publish_achievement_metadata(archive, sha256, Path(temporary))
             destination = self.archive_path(sha256)
             destination.parent.mkdir(exist_ok=True)
             if not destination.is_file():
