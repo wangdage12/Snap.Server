@@ -48,6 +48,17 @@ def gacha_items():
     return response
 
 
+@metadata_bp.get("/metadata/achievements")
+def achievement_metadata():
+    path, cache_seconds = _service().achievement_metadata()
+    if path is None:
+        return jsonify(code=1, message="暂无已发布的成就元数据"), 503, {"Cache-Control": "no-store"}
+    response = send_file(path, mimetype="application/json", conditional=True, max_age=cache_seconds)
+    response.cache_control.public = True
+    response.cache_control.must_revalidate = True
+    return response
+
+
 @metadata_bp.get("/web-api/metadata")
 @require_maintainer_permission
 def metadata_status():

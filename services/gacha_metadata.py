@@ -23,6 +23,25 @@ def build_gacha_items(archive):
     raise ValueError("元数据包缺少完整的角色、武器和材料数据")
 
 
+def build_achievement_metadata(archive):
+    with ZipFile(archive) as package:
+        names = set(package.namelist())
+        locales = {
+            entry.split("/")[1] for entry in names
+            if entry.startswith("Genshin/") and entry.count("/") == 2 and entry.endswith("/Achievement.json")
+        }
+        for locale in sorted(locales, key=lambda value: (value != "CHS", value != "EN", value)):
+            root = f"Genshin/{locale}"
+            achievement_path = f"{root}/Achievement.json"
+            goal_path = f"{root}/AchievementGoal.json"
+            if achievement_path in names and goal_path in names:
+                achievements = json.loads(package.read(achievement_path))
+                goals = json.loads(package.read(goal_path))
+                if isinstance(achievements, list) and isinstance(goals, list):
+                    return {"achievements": achievements, "goals": goals}
+    raise ValueError("元数据包缺少完整的成就数据")
+
+
 def _read_items(package, root, avatars):
     items = {}
 
