@@ -252,6 +252,7 @@ def delete_user(query: dict) -> dict | None:
 
     user_id = str(user["_id"])
     db.GachaLog.delete_many({"user_id": user_id})
+    db.Achievement.delete_many({"_id.user_id": user_id})
     if user.get("email"):
         db.verification_codes.delete_many({
             "email": user["email"],

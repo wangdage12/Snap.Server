@@ -9,6 +9,7 @@ class Config:
     EMAIL_PROVIDER = config_loader.EMAIL_PROVIDER
     EMAIL_APP_NAME = config_loader.EMAIL_APP_NAME
     EMAIL_OFFICIAL_WEBSITE = config_loader.EMAIL_OFFICIAL_WEBSITE
+    WEB_BASE_URL = config_loader.WEB_BASE_URL
     EMAIL_SUBJECT = config_loader.EMAIL_SUBJECT
     EMAIL_FROM_EMAIL = config_loader.EMAIL_FROM_EMAIL
     EMAIL_REPLY_TO = config_loader.EMAIL_REPLY_TO

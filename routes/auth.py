@@ -1,3 +1,6 @@
+from datetime import datetime, timedelta, timezone
+import hashlib
+import secrets
 from flask import Blueprint, request, jsonify
 from pymongo.errors import PyMongoError
 from app.utils.jwt_utils import create_token, verify_token, create_refresh_token
@@ -20,7 +23,7 @@ from services.verification_code_service import (
     delete_verification_codes,
     verify_code,
 )
-from app.extensions import EmailWritesUnavailable, generate_code, logger, config_loader
+from app.extensions import EmailWritesUnavailable, generate_code, logger, config_loader, client
 from app.config import Config
 
 auth_bp = Blueprint("auth", __name__)
@@ -251,6 +254,51 @@ def passport_login():
             "ExpiresIn": config_loader.JWT_EXPIRATION_HOURS * 3600
         }
     })
+
+
+@auth_bp.post('/Passport/v2/WebLoginCode')
+def passport_create_web_login_code():
+    token = request.headers.get('Authorization', '').removeprefix('Bearer ').strip()
+    user_id = verify_token(token)
+    user = get_user_by_id(user_id) if user_id else None
+    if not user:
+        return hutao_response(1, "登录无效，请重新登录\nPlease login again", status_code=401)
+
+    code = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=2)
+    client.ht_server.web_login_codes.insert_one({
+        "_id": hashlib.sha256(code.encode()).hexdigest(),
+        "user_id": user["_id"],
+        "expires_at": expires_at,
+    })
+    page = (request.get_json(silent=True) or {}).get('Page', 'gacha-log')
+    if page not in ('gacha-log', 'achievement'):
+        page = 'gacha-log'
+    web_url = Config.WEB_BASE_URL
+    return hutao_response(0, "success", {
+        "Code": code,
+        "Url": f"{web_url}/login?to={page}#code={code}",
+        "ExpiresIn": 120,
+    })
+
+
+@auth_bp.post('/Passport/v2/WebLoginCode/Exchange')
+def passport_exchange_web_login_code():
+    data = request.get_json(silent=True) or {}
+    code = data.get('Code')
+    if not isinstance(code, str) or not code or len(code) > 128:
+        return hutao_response(2, "一次性代码无效或已过期\nInvalid or expired one-time code", status_code=400)
+
+    code_hash = hashlib.sha256(code.encode()).hexdigest()
+    record = client.ht_server.web_login_codes.find_one_and_delete({
+        "_id": code_hash,
+        "expires_at": {"$gt": datetime.now(timezone.utc)},
+    })
+    user = get_user_by_id(record.get("user_id")) if record else None
+    if not user:
+        return hutao_response(2, "一次性代码无效或已过期\nInvalid or expired one-time code", status_code=400)
+
+    return hutao_response(0, "success", build_token_set(user["_id"]))
 
 
 @auth_bp.route('/Passport/v2/ResetUsername', methods=['POST'])

@@ -29,7 +29,10 @@ def gacha_log_statistics_distribution(distributionType):
     return jsonify({
         "retcode": 0,
         "message": "success",
-        "data": {}
+        "data": {
+            "TotalValidPulls": 0,
+            "Distribution": []
+        }
     })
 
 

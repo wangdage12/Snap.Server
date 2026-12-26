@@ -15,6 +15,8 @@ def create_app():
     from routes.announcement import announcement_bp
     from routes.auth import auth_bp
     from routes.gacha_log import gacha_log_bp
+    from routes.achievement import achievement_bp
+    from routes.share import share_bp
     from routes.web_api import web_api_bp
     from routes.misc import misc_bp
     from routes.download_resource import download_resource_bp
@@ -33,6 +35,8 @@ def create_app():
     app.register_blueprint(announcement_bp, url_prefix="/Announcement")
     app.register_blueprint(auth_bp)
     app.register_blueprint(gacha_log_bp)
+    app.register_blueprint(achievement_bp)
+    app.register_blueprint(share_bp)
     app.register_blueprint(web_api_bp)
     app.register_blueprint(misc_bp)
     app.register_blueprint(download_resource_bp)

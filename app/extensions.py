@@ -38,6 +38,9 @@ def init_mongo(uri: str, test_mode=False):
         logger.error(f"MongoDB connection failed: {e}")
         raise
 
+    client.ht_server.web_login_codes.create_index("expires_at", expireAfterSeconds=0)
+    client.ht_server.shares.create_index("expires_at", expireAfterSeconds=0)
+
     try:
         client.ht_server.users.create_index("email", unique=True, sparse=True)
     except OperationFailure as error:
