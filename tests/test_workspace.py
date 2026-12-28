@@ -14,7 +14,7 @@ from bson import ObjectId
 from flask import Flask
 from PIL import Image
 
-from routes.workspace import expand_legacy_names, image_author, workspace_bp
+from routes.workspace import expand_legacy_names, legacy_author_label, workspace_bp
 from services.image_project import ImageProject, parse_log
 from services.workspace_common import Conflict
 from services.metadata_service import DEFAULT_SETTINGS, MetadataService
@@ -254,7 +254,7 @@ class WorkspaceTest(unittest.TestCase):
     def test_legacy_names(self):
         alice = dict(_id=ObjectId(), UserName="alice@example.test")
         reviewer = dict(_id=ObjectId(), UserName="reviewer@example.test")
-        change = dict(author_id=str(alice["_id"]), author=image_author(alice), reviewer=image_author(reviewer))
+        change = dict(author_id=str(alice["_id"]), author=legacy_author_label(alice), reviewer=legacy_author_label(reviewer))
         db = Mock()
         with patch("app.extensions.client", db):
             db.ht_server.users.find.return_value = [alice, reviewer]
@@ -404,6 +404,27 @@ class WorkspaceTest(unittest.TestCase):
             self.assertFalse(queue.run_once())
             self.assertIsNone(queue.get(job["id"]))
             self.assertFalse(package.exists())
+
+    def test_image_uploader_full_username(self):
+        app = Flask(__name__)
+        app.extensions["metadata"] = self.metadata
+        app.register_blueprint(workspace_bp)
+        client = app.test_client()
+        client.environ_base["HTTP_AUTHORIZATION"] = "Bearer fixture"
+        db = Mock()
+        service = ImageProject(self.root)
+        project = service.status(True)["id"]
+        item = service.add(project, {IMAGE: 4})["items"][IMAGE]
+        for admin, name in [(False, "developer.long.name@example.test"), (True, "替换图片的管理员")]:
+            user = dict(_id=ObjectId(), UserName=name, IsLicensedDeveloper=True, IsMaintainer=admin)
+            db.ht_server.users.find_one.return_value = user
+            with patch("app.extensions.client", db), patch("app.decorators.verify_token", return_value=str(user["_id"])):
+                response = client.post(f"/images/{project}/upload", data={
+                    "path": IMAGE, "version": item["version"], "file": (BytesIO(png()), "one.png"),
+                })
+                self.assertEqual(response.status_code, 200)
+                item = client.get("/images").json["data"]["items"][IMAGE]
+                self.assertEqual(item["author"], name)
 
     def test_roles_and_download(self):
         app = Flask(__name__)

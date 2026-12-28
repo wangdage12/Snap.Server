@@ -28,7 +28,7 @@ def body():
     return data
 
 
-def image_author(user):
+def legacy_author_label(user):
     return f'{(user.get("UserName") or "").split("@")[0][:3]}…#{str(user["_id"])[-6:]}'
 
 
@@ -56,7 +56,7 @@ def expand_legacy_names(changes):
         if not user.get("UserName"):
             continue
         names[str(user["_id"])] = user["UserName"]
-        label = image_author(user)
+        label = legacy_author_label(user)
         reviewers[label] = user["UserName"] if label not in reviewers else None
     for change in changes:
         if masked(change["author"]):
@@ -146,7 +146,7 @@ def image_upload(project):
     if len(data) > 16 * 1024 * 1024:
         raise ValueError("图片不能超过 16 MiB")
     images().update(project, request.form.get("path"), request.form.get("version"), "upload",
-                    image_author(request.current_user), data, admin=admin())
+                    author(), data, admin=admin())
     return ok()
 
 
