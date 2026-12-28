@@ -109,7 +109,11 @@ def upload():
 @workspace_bp.get("/images")
 @require_developer_permission
 def image_list():
-    return ok(images().status(admin()))
+    project = images().status(admin())
+    descriptions = current_app.extensions["metadata"].references.descriptions(project["items"])
+    for path, item in project["items"].items():
+        item["description"] = descriptions.get(path, "")
+    return ok(project)
 
 
 @workspace_bp.post("/images/<project>/log")
@@ -188,6 +192,16 @@ def metadata_index():
 @require_developer_permission
 def metadata_file():
     return ok(editor().document(request.args.get("path")))
+
+
+@workspace_bp.get("/metadata/references")
+@require_developer_permission
+def metadata_references():
+    locale = request.args.get("locale", "CHS").upper()
+    if not re.fullmatch(r"[A-Z0-9_-]{1,32}", locale):
+        raise ValueError("语言代码无效")
+    refs, _ = current_app.extensions["metadata"].references.approved(locale)
+    return ok(list(refs.entries.values()))
 
 
 @workspace_bp.post("/metadata/changes")

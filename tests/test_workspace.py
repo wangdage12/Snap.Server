@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -89,6 +90,71 @@ class WorkspaceTest(unittest.TestCase):
         self.assertFalse(service.status(True)["items"])
         with self.assertRaises(Conflict):
             service.add(project, entries)
+
+    def reference_files(self):
+        with ZipFile(self.metadata.archive_path("a"*64), "a") as package:
+            for path, document in {
+                "CHS/Avatar/100001.json": {
+                    "Id": 100001, "Name": "测试角色", "Icon": "UI_AvatarIcon_Test",
+                    "SideIcon": "UI_AvatarIcon_Side_Test", "CultivationItems": [100121],
+                    "SkillDepot": {"Skills": [{"Name":"风刃", "Id": 8020, "Icon": "Skill_A_Wind"}]},
+                    "NameCard": {"Name":"清风", "PicturePrefix":"UI_NameCard_Test"},
+                },
+                "CHS/Material.json": [
+                    {"Id":100121,"Name":"样本材料","Icon":"UI_ItemIcon_100121"},
+                    {"Id":9007199254740993,"Name":"大型 ID","Icon":"Shared"},
+                ],
+                "EN/Material.json": [{"Id":100121,"Name":"Sample","Icon":"UI_ItemIcon_100121"}],
+                "CHS/Monster.json": [{"Id":100121,"Name":"样本怪物","DescribeId":101,"Icon":"Shared"}],
+                "CHS/Achievement.json": [{"Id":3001,"Title":"成就甲","Icon":"UI_AchievementIcon_A"}],
+                "EN/ProfilePicture.json": [{"Id":301,"Name":"Portrait","Icon":"UI_TestPortrait"}],
+            }.items():
+                package.writestr("Genshin/"+path, json.dumps(document))
+
+    def test_reference_images(self):
+        self.reference_files()
+        paths = {
+            "AvatarIcon/UI_AvatarIcon_Test.png":"角色「测试角色」的图标",
+            "AvatarIconCircle/UI_AvatarIcon_Test.png":"角色「测试角色」的圆形头像",
+            "AvatarIcon/UI_AvatarIcon_Side_Test.png":"角色「测试角色」的侧面头像",
+            "GachaAvatarImg/UI_Gacha_AvatarImg_Test.webp":"角色「测试角色」的祈愿立绘",
+            "Skill/Skill_A_Wind.png":"角色「测试角色」的技能「风刃」的图标",
+            "NameCardPic/UI_NameCard_Test_P.png":"角色「测试角色」的名片「清风」的背景图",
+            "AchievementIcon/UI_AchievementIcon_A.png":"成就「成就甲」的图标",
+            "Other/UI_TestPortrait.png":"头像「Portrait」的图标",
+            "MonsterIcon/Shared.png":"怪物「样本怪物」的图标",
+            "ItemIcon/shared.png":"物品「大型 ID」的图标",
+        }
+        expected = {"/static/raw/"+key: value for key, value in paths.items()}
+        self.assertEqual(self.metadata.references.descriptions([*expected, "/static/missing.png"]),expected)
+        self.assertFalse((self.root/"editor"/"editor.sqlite").exists())
+
+    def test_reference_locale_and_revision(self):
+        self.reference_files()
+        cache = self.metadata.references
+        refs, _ = cache.approved("EN")
+        self.assertEqual(refs.entries[("100121","物品")]["name"],"Sample")
+        self.assertEqual(refs.entries[("100121","怪物")]["name"],"样本怪物")
+        self.assertEqual(refs.entries[("9007199254740993","物品")]["name"],"大型 ID")
+        self.assertIn(("101","怪物图鉴"), refs.entries)
+        self.assertIn(("100001","角色"), refs.entries)
+        self.assertIn(("8020","技能"), refs.entries)
+        self.assertIn(("1","武器"), refs.entries)
+        path = "Genshin/CHS/Material.json"
+        file = self.editor.document(path)
+        # Store literal names even when the source JSON uses escaped characters.
+        new = json.loads(file["text"])
+        new[0]["Name"] = "新名字"
+        text = json.dumps(new)
+        change = self.editor.submit(dict(path=path,base=file["base"],text=text),"id","dev")
+        icon = "/static/raw/ItemIcon/UI_ItemIcon_100121.png"
+        self.assertIn("样本材料",cache.descriptions([icon])[icon])
+        self.editor.review(change,dict(base=file["base"],text=text,status="approved"),"admin")
+        self.assertIn("新名字",cache.descriptions([icon])[icon])
+        self.publish("b",'[{"Id":10002,"Name":"新武器","Icon":"UI_EquipIcon_Test"}]')
+        weapon = "/static/raw/EquipIcon/UI_EquipIcon_Test.png"
+        self.assertIn("新武器",cache.descriptions([weapon])[weapon])
+        self.assertNotIn(("10002","武器"),cache.approved("CHS")[0].entries)
 
     def test_reviews_and_sync(self):
         editor = self.editor
@@ -351,8 +417,12 @@ class WorkspaceTest(unittest.TestCase):
             self.assertEqual(client.get("/images").status_code, 401)
             client.environ_base["HTTP_AUTHORIZATION"] = "Bearer fixture"
             self.assertEqual(client.get("/images").status_code, 403)
+            self.assertEqual(client.get("/metadata/references").status_code, 403)
             user.update(IsMaintainer=False, IsLicensedDeveloper=True)
             self.assertEqual(client.get("/metadata").status_code, 200)
+            items = client.get("/metadata/references?locale=CHS").json["data"]
+            self.assertIn({"id": "1", "kind": "武器", "name": "old"}, items)
+            self.assertEqual(client.get("/metadata/references?locale=../").status_code, 400)
             for url in ("/images/1/log", "/images/1/entries", "/images/1/finish", "/images/1/clear-missing",
                         "/metadata/overwrite", "/metadata/changes/1/review"):
                 self.assertEqual(client.post(url).status_code, 403)
