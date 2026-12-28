@@ -43,7 +43,7 @@ def same(left, right):
 def _index(rows, key):
     table = {}
     for row in rows:
-        if not isinstance(row, dict) or type(row.get(key)) not in (str, int) or row[key] in table:
+        if not isinstance(row, dict) or type(row.get(key)) not in (str, int, Decimal) or row[key] in table:
             return None
         table[row[key]] = row
     return table
@@ -69,6 +69,20 @@ def _combined_order(primary, secondary):
     yield from added
 
 
+def _shared_insertions(order, shared, old):
+    # Compare partitions around common additions. Reordering existing IDs within
+    # one partition does not change their position relative to an insertion.
+    groups = {}
+    anchor = None
+    for key in order:
+        if key not in shared:
+            continue
+        if key not in old:
+            anchor = key
+        groups.setdefault(anchor, set()).add(key)
+    return list(groups.items())
+
+
 def merge(base, incoming, current, conflicts, path=""):
     """Keep the proposed side of overlaps for explicit review, never auto-approve."""
     if same(incoming, base):
@@ -89,10 +103,13 @@ def merge(base, incoming, current, conflicts, path=""):
             if None in tables:
                 continue
             old, proposed, latest = tables
-            common = old.keys() & proposed.keys() & latest.keys()
+            shared = proposed.keys() & latest.keys()
+            common = old.keys() & shared
             orders = [[k for k in table if k in common] for table in tables]
-            if orders[1] != orders[0] and orders[1] != orders[2]:
-                if orders[2] != orders[0]:
+            insertion_conflict = (shared != common and
+                                  _shared_insertions(proposed, shared, old) != _shared_insertions(latest, shared, old))
+            if insertion_conflict or (orders[1] != orders[0] and orders[1] != orders[2]):
+                if insertion_conflict or orders[2] != orders[0]:
                     conflicts.append(path + "/@order")
                 primary, secondary = proposed, latest
             else:

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import sqlite3
 import zlib
 from contextlib import contextmanager
@@ -31,7 +32,8 @@ CREATE TABLE IF NOT EXISTS overlaps (
 );
 """
 MAX_JSON = 64 * 1024 * 1024
-EXPORT_SECONDS = 1800
+EXPORT_SECONDS = 24 * 60 * 60
+EXPORT_TOKEN = re.compile(r"\d{10}-[0-9a-f]{32}")
 
 
 def now():
@@ -149,14 +151,19 @@ class MetadataEditor:
         try:
             db.executescript(SCHEMA)
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            if not db.execute("SELECT 1 FROM state").fetchone():
-                # Serialize first access across Gunicorn workers.
+            if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+                # Serialize first access and rebuild cached pending diffs once
+                # after upgrading the identifier and array order merge rules.
                 db.rollback()
                 db.execute("BEGIN IMMEDIATE")
-                if db.execute("INSERT OR IGNORE INTO state VALUES(1,NULL,0)").rowcount:
-                    source = self.latest()
-                    if source:
-                        self._import(db, source)
+                if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+                    if db.execute("INSERT OR IGNORE INTO state VALUES(1,NULL,0)").rowcount:
+                        source = self.latest()
+                        if source:
+                            self._import(db, source)
+                    else:
+                        self._rebase_pending(db)
+                    db.execute("PRAGMA user_version=1")
             yield db
             db.commit()
         finally:
@@ -173,9 +180,13 @@ class MetadataEditor:
                 db.execute("INSERT INTO files VALUES(?,?)", (path, digest))
         if not db.execute("SELECT 1 FROM files").fetchone():
             raise ValueError("元数据包为空")
+        self._rebase_pending(db)
+        db.execute("UPDATE state SET source=?, revision=revision+1", (source,))
+
+    @staticmethod
+    def _rebase_pending(db):
         for row in db.execute("SELECT DISTINCT path FROM changes WHERE status='pending'").fetchall():
             rebase(db, row["path"], file_hash(db, row["path"]))
-        db.execute("UPDATE state SET source=?, revision=revision+1", (source,))
 
     def overwrite(self, body):
         with self.transaction(True) as db:
@@ -188,7 +199,6 @@ class MetadataEditor:
             self._import(db, source)
 
     def index(self):
-        self.cleanup()
         with self.transaction() as db:
             state = dict(db.execute("SELECT source,revision FROM state").fetchone())
             files = [row[0] for row in db.execute("SELECT path FROM files WHERE lower(path) LIKE '%.json' ORDER BY path")]
@@ -276,19 +286,27 @@ class MetadataEditor:
                 rebase(db, path, final)
 
     def cleanup(self):
+        current = time()
         for path in self.exports.glob("*.zip"):
-            if int(path.stem.split("-")[0]) <= time():
-                try:
+            try:
+                expired = EXPORT_TOKEN.fullmatch(path.stem) and int(path.stem[:10]) <= current
+                if expired or path.stat().st_mtime <= current - EXPORT_SECONDS:
                     path.unlink(missing_ok=True)
-                except PermissionError:
-                    pass  # May still be streaming on Windows.
+            except (FileNotFoundError, PermissionError):
+                pass  # Concurrent cleanup or still streaming on Windows.
 
-    def export(self):
-        self.cleanup()
+    def export(self, revision=None):
         stage = self.exports / (uuid4().hex + ".tmp")
         try:
             with self.transaction() as db, ZipFile(stage, "w", ZIP_DEFLATED, compresslevel=1) as archive:
-                for path, content in db.execute("SELECT path,content FROM files JOIN blobs USING(hash) ORDER BY path"):
+                if revision is not None and db.execute("SELECT revision FROM state").fetchone()[0] != revision:
+                    raise Conflict("编辑区已变化，请刷新后重新打包")
+                # Blobs are immutable. Pin only the manifest, then release the read
+                # transaction so compression does not block concurrent approvals.
+                files = db.execute("SELECT path,hash FROM files ORDER BY path").fetchall()
+                db.commit()
+                for path, digest in files:
+                    content = db.execute("SELECT content FROM blobs WHERE hash=?", (digest,)).fetchone()[0]
                     archive.writestr(path, zlib.decompress(content))
             expires = int(time()) + EXPORT_SECONDS
             token = f"{expires}-{uuid4().hex}"

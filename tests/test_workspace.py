@@ -1,8 +1,11 @@
+import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import time
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
@@ -14,7 +17,7 @@ from routes.workspace import expand_legacy_names, image_author, workspace_bp
 from services.image_project import ImageProject, parse_log
 from services.workspace_common import Conflict
 from services.metadata_service import DEFAULT_SETTINGS, MetadataService
-from services.metadata_editor import MetadataEditor
+from services.metadata_editor import EXPORT_SECONDS, MetadataEditor
 from services.json_merge import merge, parse, encode
 
 FILE = "Genshin/CHS/Weapon.json"
@@ -136,6 +139,38 @@ class WorkspaceTest(unittest.TestCase):
             editor.cleanup()
         self.assertFalse(list(editor.exports.glob("*.zip")))
 
+    def test_image_path_reuse(self):
+        service = ImageProject(self.root)
+        project = service.status(True)["id"]
+        root = service.root / project / "static"
+        parent, nested = "/static/a.png", "/static/a.png/b.png"
+        sibling = "/static/a.png/c.png"
+
+        def update(path, action, **kwargs):
+            item = service.status(True)["items"][path]
+            return service.update(project, path, item["version"], action, admin=True, **kwargs)
+
+        def upload(path):
+            service.add(project, {path: 4})
+            update(path, "upload", data=png(), author="alice")
+
+        upload(nested)
+        upload(sibling)
+        update(sibling, "clear")
+        self.assertTrue((root / "a.png").is_dir())
+        update(sibling, "delete")
+        update(nested, "delete")
+        self.assertFalse((root / "a.png").exists())
+        upload(parent)
+        self.assertEqual(service.preview(project, parent), png())
+        update(parent, "rename", target=nested)
+        update(nested, "rename", target=parent)
+        self.assertEqual(service.preview(project, parent), png())
+        update(parent, "delete")
+        (root / "a.png").mkdir(parents=True)  # Leftover directory from an older release.
+        upload(parent)
+        self.assertTrue((root / "a.png").is_file())
+
     def test_clear_missing_keeps_uploads_and_checks_revision(self):
         service = ImageProject(self.root)
         project = service.status(True)["id"]
@@ -199,6 +234,111 @@ class WorkspaceTest(unittest.TestCase):
         merge(old, old[1:], parse(BASE.replace("old", "upstream")), conflicts)
         self.assertEqual(conflicts, ["/Id=1"])
 
+    def test_decimal_identifiers_match_without_rounding(self):
+        original = parse('[{"Id":1.0},{"Id":2.0}]')
+        proposed = parse('[{"Id":1},{"Id":3.0},{"Id":2.00}]')
+        current = parse('[{"Id":1.0},{"Id":2,"Name":"edited"}]')
+        conflicts = []
+        result = merge(original, proposed, current, conflicts)
+        self.assertEqual([row["Id"] for row in result], [1, 3, 2])
+        self.assertEqual(result[-1]["Name"], "edited")
+        result = merge(original, proposed[1:], current, conflicts)
+        self.assertEqual([row["Id"] for row in result], [3, 2])
+        self.assertEqual(result[-1]["Name"], "edited")
+        self.assertFalse(conflicts)
+
+    def test_shared_insertion_order_through_review(self):
+        editor = self.editor
+        old = parse(BASE)
+        first = encode([old[0], {"Id": 3}, old[1]])
+        second = encode([*old, {"Id": 3}])
+        base = editor.document(FILE)["base"]
+        a = editor.submit(dict(path=FILE, base=base, text=first), "a", "a")
+        b = editor.submit(dict(path=FILE, base=base, text=second), "b", "b")
+        self.assertEqual(editor.index()["changes"][0]["peers"], {a: ["/@order"]})
+        editor.review(b, dict(status="approved", base=base, text=second), "admin")
+        history = editor.detail(b)
+        # Simulate the persisted proposal from a deployment before order conflict detection.
+        with editor.transaction(True) as db:
+            db.execute("UPDATE changes SET proposal=base,conflicts='[]' WHERE id=?", (a,))
+            db.execute("PRAGMA user_version=0")
+        detail = editor.detail(a)
+        self.assertEqual(history, editor.detail(b))
+        self.assertEqual(detail["conflicts"], ["/@order"])
+        self.assertEqual(detail["texts"]["proposal"], first)
+        with self.assertRaises(Conflict):
+            editor.review(a, dict(status="approved", base=detail["base"], text=first), "admin")
+        editor.review(a, dict(status="approved", base=detail["base"], text=first, resolved=True), "admin")
+        self.assertEqual(editor.document(FILE)["text"], first)
+
+    def test_shared_insertions_ignore_unrelated_moves(self):
+        def rows(*ids):
+            return [{"Id": i} for i in ids]
+        conflicts = []
+        result = merge(rows(1, 2), rows(1, 2, 3), rows(2, 1, 3), conflicts)
+        self.assertEqual(result, rows(2, 1, 3))
+        self.assertFalse(conflicts)
+        result = merge(rows(1, 2), rows(1, 3, 4, 2), rows(1, 4, 3, 2), conflicts)
+        self.assertEqual(result, rows(1, 3, 4, 2))
+        self.assertEqual(conflicts, ["/@order"])
+
+    def test_export_snapshot_allows_concurrent_approval(self):
+        path = "Genshin/EN/Weapon.json"
+        base = self.editor.document(path)["base"]
+        change = self.editor.submit(dict(path=path, base=base, text=BASE), "a", "alice")
+        started, release = Event(), Event()
+        write = ZipFile.writestr
+
+        def paused_write(archive, name, content):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return write(archive, name, content)
+
+        with patch.object(ZipFile, "writestr", paused_write), ThreadPoolExecutor(1) as pool:
+            task = pool.submit(self.editor.export, 1)
+            self.assertTrue(started.wait(5))
+            try:
+                self.editor.review(change, dict(status="approved", base=base, text=BASE), "reviewer")
+            finally:
+                release.set()
+            result = task.result()
+        with ZipFile(self.editor.exports / (result["token"] + ".zip")) as archive:
+            self.assertEqual(archive.read(path), b"[]")
+        self.assertEqual(self.editor.document(path)["text"], BASE)
+
+    def test_export_worker_recovery_failure_and_expiry(self):
+        queue = self.metadata.exports
+        revision = self.editor.index()["revision"]
+        job = queue.enqueue(revision)
+        self.assertEqual(job, queue.enqueue(revision))
+        with queue._jobs() as db:
+            db.execute("UPDATE jobs SET status='running'")
+        restarted = MetadataService(self.root).exports
+        self.assertTrue(restarted.run_once())
+        ready = queue.get(job["id"])
+        self.assertEqual(ready["status"], "ready")
+        self.assertEqual(EXPORT_SECONDS, 86400)
+        self.assertAlmostEqual(ready["expires"] - time(), 86400, delta=5)
+        package = self.editor.exports / (ready["token"] + ".zip")
+        self.assertTrue(package.is_file())
+        stale = self.editor.exports / "old.zip"
+        stale.touch()
+        old = time() - 86401
+        os.utime(stale, (old, old))
+        other = self.metadata.archive_path("a" * 64)
+        os.utime(other, (old, old))
+        failed = queue.enqueue(revision + 1)
+        self.assertTrue(queue.run_once())
+        self.assertEqual(queue.get(failed["id"])["status"], "failed")
+        self.assertFalse(stale.exists())
+        self.assertTrue(other.exists())
+        self.assertTrue(package.exists())
+        with patch("services.metadata_exports.time", return_value=ready["expires"]), \
+             patch("services.metadata_editor.time", return_value=ready["expires"]):
+            self.assertFalse(queue.run_once())
+            self.assertIsNone(queue.get(job["id"]))
+            self.assertFalse(package.exists())
+
     def test_roles_and_download(self):
         app = Flask(__name__)
         app.extensions["metadata"] = self.metadata
@@ -216,7 +356,33 @@ class WorkspaceTest(unittest.TestCase):
             for url in ("/images/1/log", "/images/1/entries", "/images/1/finish", "/images/1/clear-missing",
                         "/metadata/overwrite", "/metadata/changes/1/review"):
                 self.assertEqual(client.post(url).status_code, 403)
-            token = client.post("/metadata/exports").json["data"]["token"]
+            response = client.post("/metadata/exports", json={"revision": 1})
+            self.assertEqual(response.status_code, 202)
+            job = response.json["data"]
+            self.assertEqual(job["status"], "queued")
+            lookup = "/metadata/exports/"+job["id"]+"/status"
+            self.assertEqual(client.get(lookup).json["data"]["status"], "queued")
+            queue = self.metadata.exports
+            started, release = Event(), Event()
+            export = self.editor.export
+
+            def slow_export(revision):
+                started.set()
+                self.assertTrue(release.wait(5))
+                return export(revision)
+
+            with patch.object(MetadataEditor, "export", side_effect=slow_export), ThreadPoolExecutor(1) as pool:
+                task = pool.submit(queue.run_once)
+                self.assertTrue(started.wait(5))
+                try:
+                    self.assertEqual(client.get(lookup).json["data"]["status"], "running")
+                    self.assertFalse(MetadataService(self.root).exports.run_once())
+                finally:
+                    release.set()
+                self.assertTrue(task.result())
+            ready = client.get(lookup).json["data"]
+            self.assertEqual(ready["status"], "ready")
+            token = ready["token"]
             download = client.get("/metadata/exports/"+token)
             self.assertEqual(download.status_code, 200)
             self.assertTrue(download.cache_control.no_store)

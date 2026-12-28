@@ -91,6 +91,28 @@ class ImageProject:
     def _file(self, project, path):
         return self.root / project["id"] / path[1:]
 
+    def _prune_parents(self, project, file):
+        boundary = self.root / project["id"]
+        for parent in file.parents:
+            if parent == boundary:
+                break
+            try:
+                parent.rmdir()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                break  # A sibling image still uses this directory.
+
+    @staticmethod
+    def _prepare_destination(file):
+        # Handle empty directories left by older releases. Never remove files.
+        if file.is_dir():
+            try:
+                file.rmdir()
+            except OSError as error:
+                raise Conflict("目标路径仍被其他文件占用") from error
+        file.parent.mkdir(parents=True, exist_ok=True)
+
     @staticmethod
     def _check_names(paths):
         # ZIP consumers may extract onto case-insensitive filesystems.
@@ -155,13 +177,15 @@ class ImageProject:
             if action == "upload":
                 if item["author"] and not admin:
                     raise Conflict("已有开发者上传了该图片")
-                file.parent.mkdir(parents=True, exist_ok=True)
+                self._prepare_destination(file)
                 stage = self.root / "upload.tmp"
                 stage.write_bytes(data)
                 stage.replace(file)
                 item["author"] = author
             elif action in ("clear", "delete"):
-                file.unlink(missing_ok=True)
+                if item["author"]:
+                    file.unlink(missing_ok=True)
+                self._prune_parents(project, file)
                 item["author"] = None
                 if action == "delete":
                     del items[path]
@@ -172,8 +196,19 @@ class ImageProject:
                 if item["author"]:
                     dest = self._file(project, target)
                     validate_image(target, file.read_bytes())
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    file.replace(dest)
+                    # Moving between /a.png and /a.png/b.png changes a directory
+                    # into a file or vice versa. Keep the source until commit.
+                    stage = self.root / "rename.tmp"
+                    file.replace(stage)
+                    self._prune_parents(project, file)
+                    try:
+                        self._prepare_destination(dest)
+                        stage.replace(dest)
+                    except Exception:
+                        self._prune_parents(project, dest)
+                        self._prepare_destination(file)
+                        stage.replace(file)
+                        raise
                 items[target] = item
             else:
                 raise ValueError("无效操作")

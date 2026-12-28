@@ -11,7 +11,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from app import extensions
 from app.decorators import require_developer_permission, require_full_admin_permission
 from services.image_project import ImageProject, image_path, parse_log
-from services.metadata_editor import MetadataEditor
+from services.metadata_editor import EXPORT_SECONDS, EXPORT_TOKEN, MetadataEditor
 from services.workspace_common import Conflict
 
 workspace_bp = Blueprint("workspace", __name__)
@@ -221,16 +221,29 @@ def metadata_overwrite():
 @workspace_bp.post("/metadata/exports")
 @require_developer_permission
 def metadata_export():
-    return ok(editor().export())
+    queue = current_app.extensions["metadata"].exports
+    revision = body().get("revision") if request.is_json else None
+    return ok(queue.enqueue(revision)), 202
+
+
+@workspace_bp.get("/metadata/exports/<job_id>/status")
+@require_developer_permission
+def metadata_export_status(job_id):
+    job = current_app.extensions["metadata"].exports.get(job_id)
+    if not job:
+        return jsonify(code=1, message="导出任务已过期，请重新打包"), 410
+    return ok(job)
 
 
 @workspace_bp.get("/metadata/exports/<token>")
 @require_developer_permission
 def metadata_download(token):
     service = editor()
-    service.cleanup()
     path = service.exports / f"{token}.zip"
-    if (not re.fullmatch(r"\d{10}-[0-9a-f]{32}", token)
-            or int(token[:10]) <= time() or not path.is_file()):
+    try:
+        if (not EXPORT_TOKEN.fullmatch(token) or int(token[:10]) <= time()
+                or path.stat().st_mtime + EXPORT_SECONDS <= time() or not path.is_file()):
+            return jsonify(code=1, message="下载已过期，请重新打包"), 410
+        return send_file(path, as_attachment=True, download_name="Genshin.zip")
+    except FileNotFoundError:
         return jsonify(code=1, message="下载已过期，请重新打包"), 410
-    return send_file(path, as_attachment=True, download_name="Genshin.zip")
