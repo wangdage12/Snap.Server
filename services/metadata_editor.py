@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS changes (
     id INTEGER PRIMARY KEY, path TEXT NOT NULL, author_id TEXT NOT NULL, author TEXT NOT NULL,
     created TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
     original TEXT, submitted TEXT, base TEXT, proposal TEXT, conflicts TEXT NOT NULL DEFAULT '[]',
-    reviewer TEXT, reviewed TEXT, comment TEXT, final TEXT
+    reviewer TEXT, reviewed TEXT, comment TEXT, final TEXT,
+    description TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS pending_files ON changes(status, path);
 CREATE TABLE IF NOT EXISTS overlaps (
@@ -151,19 +152,22 @@ class MetadataEditor:
         try:
             db.executescript(SCHEMA)
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            if db.execute("PRAGMA user_version").fetchone()[0] < 1:
-                # Serialize first access and rebuild cached pending diffs once
-                # after upgrading the identifier and array order merge rules.
+            if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+                # Recheck after acquiring the write lock in case another worker migrated first.
                 db.rollback()
                 db.execute("BEGIN IMMEDIATE")
-                if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version < 1:
                     if db.execute("INSERT OR IGNORE INTO state VALUES(1,NULL,0)").rowcount:
                         source = self.latest()
                         if source:
                             self._import(db, source)
                     else:
                         self._rebase_pending(db)
-                    db.execute("PRAGMA user_version=1")
+                if version < 2:
+                    if not any(row["name"] == "description" for row in db.execute("PRAGMA table_info(changes)")):
+                        db.execute("ALTER TABLE changes ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+                    db.execute("PRAGMA user_version=2")
             yield db
             db.commit()
         finally:
@@ -232,12 +236,16 @@ class MetadataEditor:
                 if not peer or row["status"] != "pending":
                     raise Conflict("待审变更已变化")
                 result["texts"]["peer"] = read_text(db, peer["proposal"])
+                result["peerDescription"] = peer["description"]
             return result
 
     def submit(self, body, user_id, author):
         path = metadata_path(body.get("path"))
         if "text" not in body:
             raise ValueError("缺少文件内容")
+        description = body.get("description", "")
+        if not isinstance(description, str) or len(description) > 4000:
+            raise ValueError("变更描述须为不超过 4000 字的文本")
         with self.transaction(True) as db:
             base = file_hash(db, path)
             require_base(body, base)
@@ -247,9 +255,9 @@ class MetadataEditor:
             if same(parse(read_text(db, base)), parse(body["text"])):
                 raise ValueError("没有可提交的改动")
             change_id = db.execute("""INSERT INTO changes
-                (path,author_id,author,created,original,submitted,base,proposal)
-                VALUES(?,?,?,?,?,?,?,?)""",
-                (path, user_id, author, now(), base, submitted, base, submitted)).lastrowid
+                (path,author_id,author,created,original,submitted,base,proposal,description)
+                VALUES(?,?,?,?,?,?,?,?,?)""",
+                (path, user_id, author, now(), base, submitted, base, submitted, description.strip())).lastrowid
             update_overlaps(db, path, change_id)
             return change_id
 

@@ -156,13 +156,31 @@ class WorkspaceTest(unittest.TestCase):
         self.assertIn("新武器",cache.descriptions([weapon])[weapon])
         self.assertNotIn(("10002","武器"),cache.approved("CHS")[0].entries)
 
+    def test_change_description_upgrade_and_validation(self):
+        editor = self.editor
+        base = editor.document(FILE)["base"]
+        body = dict(path=FILE, base=base, text="[]")
+        old_id = editor.submit(body, "id", "legacy")
+        with editor.transaction(True) as db:
+            db.execute("ALTER TABLE changes DROP COLUMN description")
+            db.execute("PRAGMA user_version=1")
+        self.assertEqual(editor.detail(old_id)["description"], "")
+        self.assertEqual(editor.detail(old_id)["texts"]["submitted"], "[]")
+        for invalid in (None, 42, [], "字" * 4001):
+            with self.assertRaisesRegex(ValueError, "变更描述"):
+                editor.submit(dict(body, description=invalid), "id", "dev")
+        change = editor.submit(dict(body, description="字" * 4000), "id", "dev")
+        self.assertEqual(editor.detail(change)["description"], "字" * 4000)
+        self.assertEqual(len(editor.index()["changes"]), 2)
+
     def test_reviews_and_sync(self):
         editor = self.editor
         original = editor.document(FILE)
         base = original["base"]
 
         def submit(text, author):
-            return editor.submit(dict(path=FILE, base=base, text=text), author, author)
+            return editor.submit(dict(path=FILE, base=base, text=text, description=f"  修改名称\n{author}  "),
+                                 author, author)
 
         a = submit(BASE.replace("old", "alice"), "alice")
         b = submit(BASE.replace("old", "bob"), "bob")
@@ -171,6 +189,8 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(changes[a]["peers"], {b: ["/Id=1/Name"]})
         self.assertFalse(changes[c]["peers"])
         self.assertIn("bob", editor.detail(a, b)["texts"]["peer"])
+        self.assertEqual(changes[a]["description"], "修改名称\nalice")
+        self.assertEqual(editor.detail(a, b)["peerDescription"], "修改名称\nbob")
         editor.review(a, dict(status="approved", text=BASE.replace("old", "adjusted"),
                               base=base, comment="manual"), "reviewer")
         with self.assertRaises(Conflict):
@@ -185,6 +205,7 @@ class WorkspaceTest(unittest.TestCase):
         self.assertIn("alice", history[0]["texts"]["submitted"])
         self.assertIn("adjusted", history[0]["texts"]["final"])
         self.assertEqual(history[1]["comment"], "duplicate")
+        self.assertEqual([row["description"] for row in history], ["修改名称\nalice", "修改名称\nbob"])
 
         upstream = BASE.replace("old", "upstream")
         self.publish("b", upstream)
@@ -194,6 +215,7 @@ class WorkspaceTest(unittest.TestCase):
         editor.overwrite(dict(source="b"*64, revision=2))
         self.assertEqual([editor.detail(i) for i in (a, b)], history)
         self.assertEqual(editor.detail(c)["texts"]["base"], upstream)
+        self.assertEqual(editor.detail(c)["description"], "修改名称\ncarol")
         self.assertIn("third", editor.detail(c)["texts"]["proposal"])
         self.assertIn("upstream", editor.detail(c)["texts"]["proposal"])
         package = editor.export()
@@ -481,8 +503,9 @@ class WorkspaceTest(unittest.TestCase):
             with patch("routes.workspace.time", return_value=int(token[:10])):
                 self.assertEqual(client.get("/metadata/exports/"+token).status_code, 410)
             submitted = client.post("/metadata/changes", json=dict(
-                path=FILE, text="[]", base=self.editor.document(FILE)["base"])).json["data"]
+                path=FILE, text="[]", base=self.editor.document(FILE)["base"], description="清理旧数据")).json["data"]
             self.assertEqual(client.get("/metadata").json["data"]["changes"][0]["author"],user["UserName"])
+            self.assertEqual(client.get("/metadata").json["data"]["changes"][0]["description"], "清理旧数据")
             user.update(IsMaintainer=True, UserName="reviewer@example.test")
             url = f"/metadata/changes/{submitted}"
             self.assertEqual(client.post(url+"/review", json=dict(
@@ -490,6 +513,7 @@ class WorkspaceTest(unittest.TestCase):
             detail = client.get(url).json["data"]
             self.assertEqual(detail["author"], "someone@example.test")
             self.assertEqual(detail["reviewer"], "reviewer@example.test")
+            self.assertEqual(detail["description"], "清理旧数据")
             project = client.get("/images").json["data"]["id"]
             self.assertEqual(client.post(f"/images/{project}/entries",
                                          json=dict(action="add", path=IMAGE)).status_code, 200)
