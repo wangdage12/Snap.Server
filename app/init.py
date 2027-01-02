@@ -22,6 +22,7 @@ def create_app():
     from routes.download_resource import download_resource_bp
     from routes.metadata import metadata_bp
     from routes.users import users_bp
+    from routes.workspace import workspace_bp
     from services.metadata_service import MetadataService
 
     data_dir = Path(config_loader.get('METADATA.DATA_DIR', 'metadata-data'))
@@ -42,6 +43,7 @@ def create_app():
     app.register_blueprint(download_resource_bp)
     app.register_blueprint(metadata_bp)
     app.register_blueprint(users_bp)
+    app.register_blueprint(workspace_bp, url_prefix="/web-api/workspace")
 
     # CORS
     @app.after_request

@@ -15,6 +15,8 @@ from filelock import FileLock, Timeout
 from app.extensions import logger
 from services.gacha_metadata import build_achievement_metadata, build_gacha_items
 from services.git_metadata_repositories import validate_branch, validate_http_url
+from services.metadata_exports import MetadataExports
+from services.metadata_references import ReferenceCache
 
 
 DEFAULT_SETTINGS = {
@@ -31,11 +33,14 @@ ARCHIVE_HASH = re.compile(r"[a-f0-9]{64}")
 class MetadataService:
     def __init__(self, data_dir: Path):
         self.data_dir = data_dir
+        self.exports = MetadataExports(self)
+        self.references = ReferenceCache(self)
         self.state_file = data_dir / "state.json"
         self.wake = Event()
         self.web_backfill_retry_at = 0
 
     def start_scheduler(self):
+        self.exports.start()
         Thread(target=self._schedule, name="metadata-sync", daemon=True).start()
 
     def _schedule(self):

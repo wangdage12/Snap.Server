@@ -34,4 +34,5 @@ def _require_roles(*roles):
 
 
 require_maintainer_permission = _require_roles("IsMaintainer")
+require_developer_permission = _require_roles("IsLicensedDeveloper")
 require_full_admin_permission = _require_roles("IsMaintainer", "IsLicensedDeveloper")
